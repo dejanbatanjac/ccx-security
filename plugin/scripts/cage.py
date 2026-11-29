@@ -188,11 +188,18 @@ def _analyze(log: Path, marker: str) -> dict:
     return r
 
 
-def run(target: str, duration: int = 10, no_env: bool = False) -> str:
+def run(target: str, duration: int = 10, no_env: bool = False, args: list[str] | None = None) -> str:
     for tool in ("bwrap", "strace"):
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool}; the cage will not run without isolation.")
     cmd, env_cfg, paths, desc = _target(target)
+    for x in args or []:      # extra arguments for the script or MCP server
+        q = Path(os.path.expanduser(x))
+        if "/" in x and q.exists():     # an existing file or folder it needs: visible, read-only
+            q = q.resolve()
+            paths.append(q)
+            x = str(q)
+        cmd.append(x)
     marker = "CCXDECOY" + secrets.token_hex(6)
     with tempfile.TemporaryDirectory(prefix="ccx-cage-") as tmp:
         tmp = Path(tmp)

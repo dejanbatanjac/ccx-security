@@ -9,7 +9,7 @@ should not?** It reads every extension, flags risky patterns, remembers a finger
 to catch silent changes, and can run an extension inside a **decoy cage** to see what it really
 does with fake secrets.
 
-> Version 0.1.1. Static checks work on any system with Python 3.10+. The cage is Linux only.
+> Version 0.1.2. Static checks work on any system with Python 3.10+. The cage is Linux only.
 
 ## Install as a Claude Code plugin
 
@@ -18,9 +18,11 @@ does with fake secrets.
 /plugin install ccx-security@ccx-security-tools
 ```
 
-Then run `/ccx-security` (or `/ccx-security:ccx-security`). Claude runs the scanner and explains
-the result in plain language. Subcommands: `/ccx-security scan`, `/ccx-security diff`,
-`/ccx-security baseline`, `/ccx-security cage <mcp-server-or-script> [--no-env]`.
+Then run `/ccx-security` (or `/ccx-security:ccx-security`). Claude runs the scanner and shows the
+short action plan. Subcommands: `/ccx-security scan`, `/ccx-security fix`, `/ccx-security diff`,
+`/ccx-security baseline`, `/ccx-security cage <mcp-server-or-script> [--no-env] [-- args]`.
+`fix` goes through the plan: Claude shows each edit it can make (for example one frontmatter line)
+and makes it only after you confirm; steps that touch secrets or need your decision are left to you.
 
 The skill has no `allowed-tools`, so Claude Code asks before it runs the scanner.
 
@@ -28,12 +30,14 @@ The skill has no `allowed-tools`, so Claude Code asks before it runs the scanner
 
 ```bash
 python3 plugin/scripts/ccx_security.py scan --out report.md        # full inventory and verdicts
+python3 plugin/scripts/ccx_security.py scan --brief                # only the short action plan
 python3 plugin/scripts/ccx_security.py scan --json                 # machine-readable result
 python3 plugin/scripts/ccx_security.py scan --root path/to/skill   # check one folder before installing
 python3 plugin/scripts/ccx_security.py baseline                    # remember a fingerprint of every extension
 python3 plugin/scripts/ccx_security.py diff                        # what changed since then (silent "rug pull")
 python3 plugin/scripts/ccx_security.py cage mobile-mcp             # run an MCP server in the decoy cage
 python3 plugin/scripts/ccx_security.py cage path/to/script.sh      # run a skill or hook script in the cage
+python3 plugin/scripts/ccx_security.py cage path/to/script.py -- --in data.json   # ... with its own arguments
 ```
 
 Exit codes: `scan` returns 2 if any extension is rated BLOCK, `diff` returns 2 if anything changed,
@@ -75,13 +79,33 @@ Exit codes: `scan` returns 2 if any extension is rated BLOCK, `diff` returns 2 i
    `initialize` and `tools/list` and runs for the chosen duration. The report lists decoy reads,
    the marker leaving through sockets, other programs' arguments or files, DNS queries (captured
    inside the cage), connection attempts, writes outside the cage and started processes.
+   Arguments after `--` go to the script or MCP server; an existing file or folder among them is
+   made visible to it read-only, so never pass a real secret that way.
 
    The empty `/run` matters: with only the network disabled, name resolution still reaches the
    host's systemd-resolved through a Unix socket in `/run`, and the host then performs a real
    DNS lookup. A caged program could leak data through DNS (e.g. `secret.attacker.example`)
    without sending a single packet itself.
 
+## Action plan
+
+`scan --out report.md` also writes `action-plan.md` and `action-plan.json` next to the report.
+The plan is short (one screen or two): the counts, then numbered steps that together fix every
+BLOCK and REVIEW finding, ordered by risk. The same change for several extensions is one step.
+Each step says why it matters, which extensions and files it applies to, the exact change, and
+who does it: *Claude can do it* (an edit of extension code or settings) or *you* (anything that
+touches secrets such as `.env` or `~/.netrc`, or needs your decision). Likely false alarms follow
+with their reasons, then notes that need no change. `action-plan.json` holds the same steps for
+other tools; its names and paths come from the scanned extensions and are untrusted data.
+
 ## Verdicts
+
+Every BLOCK and REVIEW entry ends with **What to change**: plain-language advice on what the
+finding means for you and the concrete edit that fixes it (e.g. which `allowed-tools` line to
+narrow, which environment variable should hold an API key, how to pin a version). High-risk
+patterns that look harmless in context (a `.env` that the code refuses, a file name in a list,
+the word "amplitude", code that turns telemetry off, ccx-security itself) are reported as
+**likely false alarms** with the reason and no longer raise the verdict.
 
 - **BLOCK** — a high-risk pattern in code (e.g. `curl | sh`, obfuscated code, `allowed-tools: Bash`,
   an unpinned `npx` package, or secrets access together with network access). Review it before
