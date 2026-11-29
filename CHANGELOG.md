@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 — 2026-11-29
+
+- Fix: the cage now makes the target's folder visible wherever it is. A script under `/tmp`
+  (masked inside the cage) was not found and the cage wrongly reported PASS.
+- The cage report now shows the target's last error lines, so a target that failed to start
+  is visible.
+
 ## 0.1.0 — 2026-11-29
 
 First version.

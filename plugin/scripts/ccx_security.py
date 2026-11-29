@@ -31,7 +31,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")).expanduser()

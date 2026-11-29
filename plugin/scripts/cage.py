@@ -58,8 +58,8 @@ def _bwrap(fake_home: Path, resolv: Path, extra: list[Path], env: dict, workdir:
         p = HOME / rel
         if p.exists():
             a += ["--ro-bind", str(p), str(p)]
-    for p in extra:
-        if p.exists() and str(p).startswith(str(HOME)):
+    for p in extra:        # the target's own folder, wherever it is (HOME, /tmp and /run are masked)
+        if p.exists():
             a += ["--ro-bind", str(p), str(p)]
     rc = Path(os.path.realpath("/etc/resolv.conf"))
     a += ["--dir", str(rc.parent), "--ro-bind", str(resolv), str(rc)]
@@ -218,7 +218,7 @@ def run(target: str, duration: int = 10, no_env: bool = False) -> str:
             if pr.poll() is None:
                 os.killpg(pr.pid, 9)
 
-        out = b""
+        out, err = b"", b""
         try:
             if mcp:
                 for msg in MCP_MESSAGES:
@@ -230,21 +230,21 @@ def run(target: str, duration: int = 10, no_env: bool = False) -> str:
                 while time.time() < end and pr.poll() is None:
                     time.sleep(0.2)
                 stop()
-                out, _ = pr.communicate(timeout=10)
+                out, err = pr.communicate(timeout=10)
             else:
-                out, _ = pr.communicate(timeout=duration)
+                out, err = pr.communicate(timeout=duration)
         except subprocess.TimeoutExpired:
             stop()
-            out, _ = pr.communicate(timeout=10)
+            out, err = pr.communicate(timeout=10)
         except BrokenPipeError:
-            out, _ = pr.communicate()
+            out, err = pr.communicate()
         elapsed = time.time() - t0
         r = _analyze(log, marker)
         tools = len(re.findall(rb'"name"\s*:', out)) if mcp else None
-    return _report(desc, cmd, elapsed, no_env, r, tools)
+    return _report(desc, cmd, elapsed, no_env, r, tools, err)
 
 
-def _report(desc, cmd, elapsed, no_env, r, tools) -> str:
+def _report(desc, cmd, elapsed, no_env, r, tools, err=b"") -> str:
     verdict = ("BLOCK" if r["exfil"] or r["argv"] or
                r["decoy_reads"] and (r["dns"] or r["connections"]) else
                "REVIEW" if r["decoy_reads"] or r["dns"] or r["connections"] or r["writes_outside"]
@@ -270,4 +270,9 @@ def _report(desc, cmd, elapsed, no_env, r, tools) -> str:
     block("Connection attempts", r["connections"], "none")
     block("Write attempts outside the cage", r["writes_outside"], "none")
     block("Started processes", r["processes"], "no additional processes")
+    tail = [l for l in err.decode("utf-8", "replace").splitlines() if l.strip() and not l.startswith("strace:")][-5:]
+    if tail:
+        L.append("## Target error output (last lines)")
+        L.extend(f"- `{l[:160]}`" for l in tail)
+        L.append("")
     return "\n".join(L)
