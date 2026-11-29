@@ -1,0 +1,23 @@
+{
+  "name": "ccx-security",
+  "displayName": "ccx-security",
+  "version": "0.1.0",
+  "description": "Security checks for Claude Code eXtensions: inventories skills, plugins, hooks, MCP servers and instruction files, flags risky patterns, detects silent changes, and runs an extension in a decoy cage to observe what it really does.",
+  "author": {
+    "name": "Dejan Batanjac"
+  },
+  "homepage": "https://github.com/dejanbatanjac/ccx-security",
+  "repository": "https://github.com/dejanbatanjac/ccx-security",
+  "license": "MIT",
+  "keywords": [
+    "security",
+    "supply-chain",
+    "audit",
+    "skills",
+    "plugins",
+    "mcp",
+    "hooks",
+    "sandbox",
+    "canary"
+  ]
+}

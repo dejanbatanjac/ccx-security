@@ -1,0 +1,14 @@
+{
+  "name": "ccx-security-tools",
+  "owner": {
+    "name": "Dejan Batanjac"
+  },
+  "description": "Marketplace for ccx-security, security checks for Claude Code eXtensions.",
+  "plugins": [
+    {
+      "name": "ccx-security",
+      "source": "./plugin",
+      "description": "Security checks for Claude Code eXtensions (skills, plugins, hooks, MCP servers)."
+    }
+  ]
+}
