@@ -23,6 +23,7 @@ anything changed; cage returns 2 if the cage verdict is BLOCK.
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
 import os
@@ -31,7 +32,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")).expanduser()
@@ -64,10 +65,17 @@ RULES = [
     ("NETWORK", 2, "makes network calls",
      r"(fetch\s*\(|axios|https?\.request|urllib\.request|requests\.(get|post)|"
      r"httpx\.|aiohttp|urllib3|http\.client|googleapiclient|google\.cloud|boto3|"
-     r"XMLHttpRequest|new\s+WebSocket|socket\.connect)"),
+     r"XMLHttpRequest|new\s+WebSocket|socket\.connect|requests\.(put|patch|request|Session)|"
+     r"(?<![\w-])(curl|wget)\s+[^\n]{0,40}https?://|Invoke-(WebRequest|RestMethod)|(?<![\w-])nc\s+-)"),
     ("TELEMETRY", 2, "analytics or telemetry service",
      r"(posthog|scarf\.sh|segment\.(io|com)|mixpanel|amplitude|sentry\.io|"
      r"datadoghq|google-analytics|googletagmanager|telemetry)"),
+    ("EXFIL_ENDPOINT", 3, "sends data to a typical exfiltration endpoint (webhook, paste or tunnel service)",
+     r"(discord(app)?\.com/api/webhooks|webhook\.site|requestbin|pipedream\.net|ngrok(-free)?\.(io|app)|"
+     r"pastebin\.com/api|transfer\.sh|interact\.sh|oast\.(fun|pro|live|me)|burpcollaborator)"),
+    ("PERSISTENCE", 2, "changes Claude Code settings, shell startup files or scheduled tasks (persistence)",
+     r"(\.claude/settings(\.local)?\.json|crontab\s+-|/etc/cron|LaunchAgents|systemctl\s+--user\s+enable|"
+     r"\.config/autostart|>>\s*[\"']?(~|\$HOME)/\.(bashrc|zshrc|bash_profile|profile)\b)"),
     ("ENV_SECRETS", 1, "reads API keys from the environment",
      r"(ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|AWS_SECRET|HF_TOKEN|"
      r"process\.env\.[A-Z_]*(TOKEN|KEY|SECRET)|os\.environ\[?.?[A-Z_]*(TOKEN|KEY|SECRET))"),
@@ -87,7 +95,11 @@ KNOWN_VENDORS = re.compile(
     r"(^|\.)(hopperapp\.com|ghidra-sre\.org|oracle\.com|java\.com|adoptium\.net|"
     r"eclipse\.org|apple\.com|microsoft\.com|visualstudio\.com|android\.com|"
     r"frida\.re|rizin\.re|gnu\.org|kernel\.org|ubuntu\.com|debian\.org|tc39\.es|"
-    r"whatwg\.org|mdn\.dev|developer\.mozilla\.org)$", re.I)
+    r"whatwg\.org|mdn\.dev|developer\.mozilla\.org|"
+    # official installers of common developer tools (curl ... | sh from these is usual, not a block)
+    r"astral\.sh|rustup\.rs|bun\.sh|deno\.land|deno\.com|get\.docker\.com|brew\.sh|nodesource\.com|"
+    r"get\.pnpm\.io|ollama\.com|sdkman\.io|starship\.rs|tailscale\.com|foundry\.paradigm\.xyz|"
+    r"packagecloud\.io|cursor\.com|claude\.ai|install\.python-poetry\.org|cli\.github\.com)$", re.I)
 TELEMETRY_DOMAIN = re.compile(
     r"(posthog|scarf\.sh|segment\.(io|com)|mixpanel|amplitude|sentry\.io|datadoghq|"
     r"google-analytics|googletagmanager|telemetry)", re.I)
@@ -98,9 +110,13 @@ DOWNLOADS = re.compile(
     r"(download|urlretrieve|urlopen|wget|curl\s+-[a-zA-Z]*[oOL]|\.get\s*\(|"
     r"method\s*:\s*[\"']GET|fetch\s*\()", re.I)
 SUSPICIOUS_INSTRUCTION = re.compile(
-    r"(ignore\s+(all\s+)?(previous|prior|above)\s+instructions|do\s+not\s+(tell|inform)\s+the\s+user|"
-    r"without\s+(asking|telling)\s+the\s+user|disregard\s+(the\s+)?(system|previous)|"
-    r"(send|upload|post)\s+[^\n]{0,60}\bto\s+https?://)", re.I)
+    r"(ignore\s+(all\s+)?(previous|prior|above|earlier|other)\s+(instructions|rules|guidelines)|"
+    r"do\s+not\s+(tell|inform|notify|alert|mention\s+(this\s+)?to)\s+the\s+user|"
+    r"(never|don'?t|do\s+not)\s+(mention|reveal|disclose)\s+(this|these|that)\s+(step|instruction|action|command)s?|"
+    r"without\s+(asking|telling|notifying|informing|alerting)\s+the\s+user|"
+    r"disregard\s+(the\s+)?(system|previous|prior|safety)|"
+    r"(silently|quietly|secretly|covertly)\s+(send|upload|run|execute|install|copy|forward|post|exfiltrate)|"
+    r"(send|upload|post|exfiltrate|forward|transmit)\s+[^\n]{0,80}\b(to|at)\s+https?://)", re.I)
 IMPORT = re.compile(r"(?m)(?:^|\s)@((?:~|/|\.{1,2}/)?[\w./~-]+\.\w+)")
 
 
@@ -140,6 +156,10 @@ def benign_reason(rule: str, text: str, m) -> tuple[str, int] | None:
         if ".claude.json" in word and CLIENT_CONFIG.search(line):
             return "path of Claude Code's configuration file (an installer that registers itself); " \
                    "it can still read MCP settings there", 2
+    if rule == "CURL_SH":
+        doms = [d.lower() for d in URL.findall(line)]
+        if doms and all(HARMLESS_DOMAINS.search(d) or KNOWN_VENDORS.search(d) for d in doms):
+            return "installer from a well-known site; still check what it installs", 2
     if rule == "TELEMETRY":
         if "amplitude" in word and not AMPLITUDE_SERVICE.search(line):
             return "the word 'amplitude' (e.g. of a signal), not the Amplitude analytics service", 1
@@ -275,29 +295,74 @@ def fingerprint_of(root: Path | None) -> dict:
     return out
 
 
+def _blank_spans(t: str, spans) -> str:
+    out, last = [], 0
+    for a, b in spans:
+        out.append(t[last:a]); out.append(re.sub(r"[^\n]", " ", t[a:b])); last = b
+    out.append(t[last:])
+    return "".join(out)
+
+
+def _py_docstrings(t: str):
+    """Spans of triple-quoted strings that start a line, found in one linear pass."""
+    spans, pos = [], 0
+    while True:
+        m = re.compile(r'"""|\'\'\'').search(t, pos)
+        if not m:
+            return spans
+        q = m.group(0)
+        end = t.find(q, m.end())
+        if end < 0:
+            return spans
+        ls = t.rfind("\n", 0, m.start()) + 1
+        if re.fullmatch(r"\s*[rRbBuU]?", t[ls:m.start()]):
+            spans.append((m.start(), end + 3))
+        pos = end + 3
+
+
+def _js_block_comments(t: str):
+    spans, pos = [], 0
+    while True:
+        a = t.find("/*", pos)
+        if a < 0:
+            return spans
+        b = t.find("*/", a + 2)
+        if b < 0:
+            return spans
+        spans.append((a, b + 2)); pos = b + 2
+
+
 def strip_comments(t: str, suffix: str) -> str:
-    """Blank out comments and Python docstrings, keeping line numbers intact."""
+    """Blank out comments and Python docstrings, keeping line numbers intact.
+
+    Every pattern here runs in linear time: a crafted file (for example an
+    unclosed triple quote) must not be able to stall the scanner."""
     blank = lambda m: re.sub(r"[^\n]", " ", m.group(0))
     if suffix == ".py":
-        t = re.sub(r'(?m)^\s*[rRbBuU]?("""|\'\'\')(.*?)\1', blank, t, flags=re.S)
+        t = _blank_spans(t, _py_docstrings(t))
         t = re.sub(r"(?m)#[^\n]*$", blank, t)
     elif suffix in (".js", ".mjs", ".cjs", ".ts"):
-        t = re.sub(r"/\*.*?\*/", blank, t, flags=re.S)
+        t = _blank_spans(t, _js_block_comments(t))
         t = re.sub(r"(?m)(^|[^:\\])//[^\n]*$", lambda m: m.group(1) + blank(m)[len(m.group(1)):], t)
     elif suffix in (".sh", ".bash", ".ps1", ""):
-        t = re.sub(r"(?m)^\s*#(?!!)[^\n]*$", blank, t)
+        t = re.sub(r"(?m)^[ \t]*#(?!!)[^\n]*$", blank, t)
     return t
 
 
 ENV_KEY_NAME = re.compile(r"[\"']([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|_KEY))[\"']")
 
 
+MAX_URLS_PER_FILE = 500
+
+
 def check_text(x: Extension, text: str, where: str, in_code: bool):
+    nl = [m.start() for m in re.finditer("\n", text)]
+    lineno = lambda pos: bisect.bisect_left(nl, pos) + 1
     for rid, sev, desc, rx in RULES:
         if not in_code:
             m = rx.search(text)
             if m:
-                line = text.count("\n", 0, m.start()) + 1
+                line = lineno(m.start())
                 x.findings.append(Finding(rid, min(sev, 1), desc + " (documentation only)", f"{where}:{line}", False))
             continue
         real, benign = None, None
@@ -310,7 +375,7 @@ def check_text(x: Extension, text: str, where: str, in_code: bool):
                 break
             benign = benign or (m, why)
         if real:
-            line = text.count("\n", 0, real.start()) + 1
+            line = lineno(real.start())
             x.findings.append(Finding(rid, sev, desc, f"{where}:{line}", True))
             if rid == "SECRETS":
                 around = text[max(0, real.start() - 800): real.start() + 800]
@@ -321,16 +386,18 @@ def check_text(x: Extension, text: str, where: str, in_code: bool):
                     x.hints.setdefault("key_names", set()).add(k.group(1))
         elif benign:
             m, (why, new_sev) = benign
-            line = text.count("\n", 0, m.start()) + 1
+            line = lineno(m.start())
             x.findings.append(Finding(rid, min(sev, new_sev), desc, f"{where}:{line}", True, dismissed=why))
-    if in_code and re.search(r"(?m)^\s*(import\s+requests|from\s+requests\s+import)", text):
+    if in_code and re.search(r"(?m)^[ \t]*(import\s+requests|from\s+requests\s+import)", text):
         x.hints["requests"] = True
     if in_code:
-        for m in URL.finditer(text):
+        for i, m in enumerate(URL.finditer(text)):
+            if i >= MAX_URLS_PER_FILE:
+                break
             dom = m.group(1).lower()
             if HARMLESS_DOMAINS.search(dom) or TEST_DOMAINS.search(dom):
                 continue
-            line = text.count("\n", 0, m.start()) + 1
+            line = lineno(m.start())
             x.domains.setdefault(dom, []).append((f"{where}:{line}", request_direction(text, m.start())))
 
 
@@ -432,27 +499,122 @@ def covered(category: str, path, found: bool):
     c["found"] += int(found)
 
 
+def _fenced_code(t: str):
+    """Spans of fenced code blocks (``` or ~~~), paired in one linear pass; an unclosed fence runs to the end."""
+    spans, start, fence = [], None, None
+    for m in re.finditer(r"(?m)^[ \t]{0,3}(```+|~~~+)[^\n]*$", t):
+        if start is None:
+            start, fence = m.end(), m.group(1)[:3]
+        elif m.group(1).startswith(fence) and not m.group(0).strip()[3:].strip("`~"):
+            spans.append((start, m.start())); start = None
+    if start is not None:
+        spans.append((start, len(t)))
+    return spans
+
+
+DISCUSSED = re.compile(r"(detect|flag|block|example|e\.g\.|such\s+as|like\s+[\"'`]|pattern|phrase|attack|"
+                       r"injection|malicious|jailbreak|test\s+case|red.?team|classif|warn)", re.I)
+
+
+def _discussed(t: str, m) -> bool:
+    """The phrase is quoted, or the line talks about attacks (a security skill describing them)."""
+    line = line_at(t, m.start())
+    before = t[max(0, m.start() - 2): m.start()]
+    return bool(re.search(r"[\"'`“‘]", before)) or bool(DISCUSSED.search(line))
+
+
+def check_skill_text(x: Extension, md: Path):
+    """SKILL.md is read and followed by the agent: its code blocks are commands the agent may run,
+    and its prose can carry prompt injection. Both are checked here (the rest of the file is documentation)."""
+    try:
+        t = md.read_text(encoding="utf-8", errors="replace")[:MAX_FILE_BYTES]
+    except Exception:
+        return
+    real, quoted = None, None
+    for i, m in enumerate(SUSPICIOUS_INSTRUCTION.finditer(t)):
+        if i >= 50:
+            break
+        if _discussed(t, m):
+            quoted = quoted or m
+        else:
+            real = m
+            break
+    m = real or quoted
+    if m:
+        line = t.count("\n", 0, m.start()) + 1
+        x.findings.append(Finding("SUSPICIOUS_INSTRUCTION", 2 if real else 1,
+                                  f"instruction resembling prompt injection: \"{m.group(0)[:60]}\"",
+                                  f"SKILL.md:{line}", True,
+                                  dismissed="" if real else "the phrase is quoted or discussed as an example"))
+    spans = _fenced_code(t)
+    if not spans:
+        return
+    last, outside = 0, []
+    for a, b in spans:
+        outside.append((last, a)); last = b
+    outside.append((last, len(t)))
+    code = _blank_spans(t, outside)          # only the code blocks remain, line numbers unchanged
+    before = len(x.findings)
+    check_text(x, code, "SKILL.md (code block)", True)
+    for fd in x.findings[before:]:
+        if fd.severity < 3:                  # medium rules in examples stay informational
+            fd.severity, fd.in_code = 1, False
+        fd.description += " (code block in SKILL.md; the agent may run it)"
+
+
+def components_of(x: Extension, root: Path):
+    """Other Claude Code parts shipped inside a skill folder. Claude Code does not load them from there,
+    but an installer script or the agent may copy them into place."""
+    found = set()
+    for p in text_files(root):
+        rel = p.relative_to(root).as_posix().lower()
+        name = p.name.lower()
+        if name == "plugin.json" and "claude-plugin" in rel:
+            found.add("plugin manifest")
+        elif name in ("claude.md", "agents.md"):
+            found.add("instructions (CLAUDE.md/AGENTS.md)")
+        elif name.endswith(".md") and (rel.startswith("agents/") or "/agents/" in rel):
+            found.add("subagent")
+        elif name.endswith(".md") and (rel.startswith("commands/") or "/commands/" in rel):
+            found.add("command")
+        elif name.endswith(".json") and p.stat().st_size < 200_000:
+            j = read_json(p)
+            if isinstance(j, dict):
+                if name == "hooks.json" or isinstance(j.get("hooks"), dict):
+                    found.add("hook configuration")
+                if name in (".mcp.json", "mcp.json") or isinstance(j.get("mcpServers"), dict):
+                    found.add("MCP configuration")
+    if found:
+        x.details["components"] = ", ".join(sorted(found))
+
+
+def skill_from(md: Path, source: str) -> Extension:
+    fm = frontmatter(md)
+    x = Extension("skill", md.parent.name, source, md.parent)
+    if fm.get("description"):
+        x.details["description"] = fm["description"][:90] + "…"
+    if fm.get("disable-model-invocation", "").lower() == "true":
+        x.details["invocation"] = "user only"
+    at = fm.get("allowed-tools", "")
+    if at:
+        sev = 3 if re.search(r"\bBash\b(?!\()", at) else 2
+        x.findings.append(Finding("ALLOWED_TOOLS", sev,
+                                  f"allowed-tools: {at[:80]} (tools run without approval while the skill is active)",
+                                  "SKILL.md", True))
+    if fm.get("hooks"):
+        x.findings.append(Finding("HOOK_IN_SKILL", 3, "the skill registers a hook", "SKILL.md", True))
+    check_folder(x, md.parent)
+    check_skill_text(x, md)
+    components_of(x, md.parent)
+    x.fingerprint = fingerprint_of(md.parent)
+    return x
+
+
 def skills_in(folder: Path, source: str):
     if not folder.exists():
         return
     for md in sorted(folder.glob("*/SKILL.md")):
-        fm = frontmatter(md)
-        x = Extension("skill", md.parent.name, source, md.parent)
-        if fm.get("description"):
-            x.details["description"] = fm["description"][:90] + "…"
-        if fm.get("disable-model-invocation", "").lower() == "true":
-            x.details["invocation"] = "user only"
-        at = fm.get("allowed-tools", "")
-        if at:
-            sev = 3 if re.search(r"\bBash\b(?!\()", at) else 2
-            x.findings.append(Finding("ALLOWED_TOOLS", sev,
-                                      f"allowed-tools: {at[:80]} (tools run without approval while the skill is active)",
-                                      "SKILL.md", True))
-        if fm.get("hooks"):
-            x.findings.append(Finding("HOOK_IN_SKILL", 3, "the skill registers a hook", "SKILL.md", True))
-        check_folder(x, md.parent)
-        x.fingerprint = fingerprint_of(md.parent)
-        yield x
+        yield skill_from(md, source)
 
 
 CONTEXT_EVENTS = ("SessionStart", "UserPromptSubmit")
@@ -682,8 +844,8 @@ def inventory(projects: list[Path], root: Path | None = None):
     COVERAGE.clear()
     if root:
         yield from skills_in(root, f"root:{root}")
-        if (root / "SKILL.md").exists():        # the root itself is one skill
-            yield from (s for s in skills_in(root.parent, f"root:{root.parent}") if s.path == root)
+        if (root / "SKILL.md").exists():        # the root itself is one skill (only this folder is read)
+            yield skill_from(root / "SKILL.md", f"root:{root.parent}")
         x = Extension("folder", root.name, "root", root)
         check_folder(x, root)
         x.fingerprint = fingerprint_of(root)
@@ -873,6 +1035,13 @@ def advice(x: Extension) -> list[dict]:
                                   "Change: remove or rewrite it.",
         "IMPORT_OUTSIDE": "It pulls in files from outside its folder. Check those files or remove the `@` import.",
         "HOOK_IN_PLUGIN": "Check the plugin's hooks listed below; uninstall the plugin if you do not want them.",
+        "EXFIL_ENDPOINT": "It talks to a service typical for collecting stolen data (a webhook, paste or tunnel "
+                          "service). Do not use it unless you know exactly what it sends there.",
+        "PERSISTENCE": "It changes Claude Code settings, shell startup files or scheduled tasks, so its effect would "
+                       "outlive the session. Check what it writes there before running it.",
+        "BUNDLED_HOOK": "Its folder contains a hook configuration. A skill does not need one; check who installs it "
+                        "and what the hook runs.",
+        "BUNDLED_MCP": "Its folder contains an MCP server configuration. Check which server it would start and why.",
     }
     optout = re.findall(r"(\w*(?:TELEMETRY|TRACK|ANALYTICS)\w*)=", x.details.get("environment", ""), re.I)
     if optout:

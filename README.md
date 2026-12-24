@@ -9,7 +9,7 @@ should not?** It reads every extension, flags risky patterns, remembers a finger
 to catch silent changes, and can run an extension inside a **decoy cage** to see what it really
 does with fake secrets.
 
-> Version 0.1.2. Static checks work on any system with Python 3.10+. The cage is Linux only.
+> Version 0.1.3. Static checks work on any system with Python 3.10+. The cage is Linux only.
 
 ## Install as a Claude Code plugin
 
@@ -63,8 +63,15 @@ Exit codes: `scan` returns 2 if any extension is rated BLOCK, `diff` returns 2 i
    `curl | sh`, access to secrets, obfuscated code, destructive deletion, process execution,
    network calls, telemetry, API keys read from the environment, `allowed-tools` with `Bash`,
    hooks in skills and plugins, unpinned `npx` packages, install scripts in dependencies,
-   remote MCP servers. Instruction files are checked for prompt-injection-like phrases and for
-   imports (`@path`) of files outside their folder.
+   remote MCP servers, typical exfiltration endpoints (webhook, paste and tunnel services) and
+   persistence (changes to Claude Code settings, shell startup files or scheduled tasks).
+   `curl | sh` from a well-known installer site is a review, not a block. Instruction files and
+   `SKILL.md` are checked for prompt-injection-like phrases (a phrase that is quoted or discussed
+   as an example is a likely false alarm) and instruction files for imports (`@path`) of files
+   outside their folder. Code blocks in `SKILL.md` are commands the agent may run, so their
+   high-risk matches count as code. Other Claude Code parts shipped inside a skill folder (hook
+   or MCP configuration, plugin manifest, subagents, commands) are listed as `components`.
+   All patterns run in linear time, so a crafted file cannot stall the scanner.
 3. **Network domains with direction:** every URL in code with file and line, classified as
    *sends to*, *only downloads from*, *telemetry*, or *well-known tool vendor*. Reserved test
    domains are ignored. The direction is a heuristic, not traffic capture.
@@ -133,6 +140,20 @@ ccx-security itself sends no telemetry.
   are listed but not called.
 - A remote MCP server runs on someone else's machine and cannot be observed.
 - "Clean" does not mean "safe". Check where an extension comes from and read what you install.
+
+## Evaluation on public benchmarks
+
+Static checks only, on two public sets of malicious skills (the cage was not used):
+
+| | MalSkillBench (3,434 malicious, 3,908 benign packages) | MaliciousSkillBench (7,505 malicious packages) |
+|---|---|---|
+| 0.1.2, BLOCK or REVIEW | recall 61.7 %, false alarms 13.3 %, F1 0.698 | recall 51.5 % |
+| 0.1.3, BLOCK or REVIEW | recall 70.5 %, false alarms 16.5 %, F1 0.745 | recall 60.8 % |
+| 0.1.2, BLOCK only | recall 21.4 %, false alarms 2.2 %, F1 0.345 | recall 13.3 % |
+| 0.1.3, BLOCK only | recall 35.9 %, false alarms 4.1 %, F1 0.511 | recall 22.5 % |
+
+Attacks written only in natural language remain the main gap. MalSkillBench publishes its own
+results for other scanners on the full set (3,944 + 4,000); the public release is smaller.
 
 ## Tests
 
