@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4 — 2026-12-24
+
+- **A cage that cannot start no longer reports PASS.** Where user namespaces are not allowed
+  (for example in hosted notebooks such as Google Colab), bwrap fails at once; 0.1.3 still
+  printed "verdict: PASS" with nothing observed. The cage now checks first that bwrap can
+  isolate a program and stops with a clear message if it cannot; a bwrap error during a run
+  gives "verdict: ERROR" and exit code 3.
+
 ## 0.1.3 — 2026-12-24
 
 Changes after an evaluation on two public benchmarks of malicious skills (MalSkillBench and

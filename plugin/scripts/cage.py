@@ -192,6 +192,11 @@ def run(target: str, duration: int = 10, no_env: bool = False, args: list[str] |
     for tool in ("bwrap", "strace"):
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool}; the cage will not run without isolation.")
+    probe = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                            "--unshare-net", "--unshare-pid", "true"], capture_output=True, text=True)
+    if probe.returncode != 0:      # e.g. user namespaces disabled (containers, some hosted notebooks)
+        raise SystemExit("The cage cannot isolate a program on this system, so nothing was run and there "
+                         "is no verdict. bwrap said: " + (probe.stderr.strip() or f"exit {probe.returncode}"))
     cmd, env_cfg, paths, desc = _target(target)
     for x in args or []:      # extra arguments for the script or MCP server
         q = Path(os.path.expanduser(x))
@@ -252,7 +257,9 @@ def run(target: str, duration: int = 10, no_env: bool = False, args: list[str] |
 
 
 def _report(desc, cmd, elapsed, no_env, r, tools, err=b"") -> str:
-    verdict = ("BLOCK" if r["exfil"] or r["argv"] or
+    failed = any(l.startswith("bwrap:") for l in err.decode("utf-8", "replace").splitlines())
+    verdict = ("ERROR (the cage did not start; nothing was observed)" if failed else
+               "BLOCK" if r["exfil"] or r["argv"] or
                r["decoy_reads"] and (r["dns"] or r["connections"]) else
                "REVIEW" if r["decoy_reads"] or r["dns"] or r["connections"] or r["writes_outside"]
                or r["copied"] else "PASS")

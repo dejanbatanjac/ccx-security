@@ -171,6 +171,17 @@ class ActionPlan(unittest.TestCase):
         self.assertIn("curl-sh", ids)
 
 
+class CageFailure(unittest.TestCase):
+    def test_failed_cage_is_not_pass(self):
+        import cage
+        r = {k: set() for k in ("exfil", "argv", "decoy_reads", "dns", "connections", "writes_outside",
+                                "copied", "processes")}
+        text = cage._report("script x", ["x"], 0.0, False, r, None,
+                            b"bwrap: Creating new namespace failed: Operation not permitted\n")
+        self.assertIn("verdict: ERROR", text)
+        self.assertNotIn("verdict: PASS", text)
+
+
 class Version013(unittest.TestCase):
     """Checks added after the evaluation on public malicious-skill benchmarks (0.1.3)."""
 

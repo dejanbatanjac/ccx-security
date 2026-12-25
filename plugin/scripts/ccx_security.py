@@ -32,7 +32,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 HOME = Path.home()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")).expanduser()
@@ -1380,7 +1380,7 @@ def main():
         import cage
         text = cage.run(a.target, a.duration, a.no_env, target_args)
         emit(text, a.out)
-        sys.exit(2 if "verdict: BLOCK" in text else 0)
+        sys.exit(2 if "verdict: BLOCK" in text else 3 if "verdict: ERROR" in text else 0)
 
     root = Path(a.root).expanduser().resolve() if a.root else None
     projects = [] if root else sorted(set(known_projects()) | {Path(p).expanduser() for p in a.project})

@@ -9,7 +9,7 @@ should not?** It reads every extension, flags risky patterns, remembers a finger
 to catch silent changes, and can run an extension inside a **decoy cage** to see what it really
 does with fake secrets.
 
-> Version 0.1.3. Static checks work on any system with Python 3.10+. The cage is Linux only.
+> Version 0.1.4. Static checks work on any system with Python 3.10+. The cage is Linux only.
 
 ## Install as a Claude Code plugin
 
